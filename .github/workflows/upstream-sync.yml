@@ -1,0 +1,83 @@
+# Fork only: builds the server tarballs for upstream's releases.
+#
+# Once a day (and on a manual run) it looks up the latest vX.Y.Z tag of
+# doop-design/doop. When this fork has no release for that tag carrying both
+# Linux tarballs, it copies the tag from upstream into the fork and starts
+# server-release.yml on it, which builds the tarballs and attaches them to the
+# fork's release of that tag.
+#
+# Token: GITHUB_TOKEN may not push commits that change workflow files, and a
+# new upstream tag usually brings some. Add an UPSTREAM_SYNC_TOKEN secret (a
+# PAT with contents and workflows read/write on this fork) so the tag push is
+# never refused; without it the push is tried with GITHUB_TOKEN.
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: https://github.com/doop-design/doop.git
+      GH_TOKEN: ${{ github.token }}
+      PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+    steps:
+      - name: Find upstream's latest release tag
+        id: latest
+        run: |
+          tag=$(git ls-remote --tags --refs "$UPSTREAM" 'refs/tags/v*' | sed 's#.*refs/tags/##' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ -z "$tag" ]; then
+            echo "::error::no vX.Y.Z tag found upstream"
+            exit 1
+          fi
+          echo "Latest upstream tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Check the fork's release for the tarballs
+        id: have
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          missing=false
+          for arch in x64 arm64; do
+            if ! grep -qxF "doop-$TAG-linux-$arch.tar.gz" <<< "$assets"; then missing=true; fi
+          done
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+          if [ "$missing" = false ]; then echo "$TAG already has both tarballs"; fi
+      - name: Copy the tag from upstream
+        if: steps.have.outputs.missing == 'true'
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            echo "$TAG is already in the fork"
+            exit 0
+          fi
+          git init -q sync && cd sync
+          git fetch -q --no-tags "$UPSTREAM" "refs/tags/$TAG:refs/tags/$TAG"
+          git push "https://x-access-token:$PUSH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG"
+      - name: Start Server Release on the tag
+        if: steps.have.outputs.missing == 'true'
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          # its own assignment, so a failed lookup stops the step rather than reading as "no build yet"
+          running=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow server-release.yml \
+            --json status --jq '[.[] | select(.status != "completed")] | length')
+          if [ "$running" -gt 0 ]; then
+            echo "Server Release is already running"
+            exit 0
+          fi
+          gh workflow run server-release.yml --repo "$GITHUB_REPOSITORY" -f tag="$TAG"
